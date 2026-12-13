@@ -15,9 +15,9 @@
     },
     "typing": {
       "$pairId": {
-        ".read": "auth != null && $pairId.contains(auth.uid)",
+        ".read": "auth != null && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid))",
         "$uid": {
-          ".write": "auth != null && auth.uid === $uid && $pairId.contains(auth.uid)",
+          ".write": "auth != null && auth.uid === $uid && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid))",
           ".validate": "newData.isNumber() || newData.val() === null"
         }
       }
@@ -25,9 +25,9 @@
 
     "messages": {
       "$pairId": {
-        ".read": "auth != null && $pairId.contains(auth.uid)",
+        ".read": "auth != null && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid))",
         "$messageId": {
-          ".write": "auth != null && $pairId.contains(auth.uid)",
+          ".write": "auth != null && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid)) && !data.exists() && newData.exists()",
           ".validate": "newData.hasChildren(['senderUid', 'text', 'createdAt'])",
           "senderUid": {
             ".validate": "newData.isString() && (newData.val() === auth.uid || newData.val() === data.val())"
@@ -40,7 +40,8 @@
           },
           "readBy": {
             "$uid": {
-              ".validate": "newData.isNumber()"
+              ".write": "auth != null && auth.uid === $uid && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid)) && data.parent().parent().exists() && newData.exists()",
+              ".validate": "newData.isNumber() && ($uid === auth.uid || newData.val() === data.val())"
             }
           },
           "replyTo": {
@@ -63,13 +64,13 @@
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
         "$pairId": {
-          ".write": "auth != null && $pairId.contains(auth.uid) && $pairId.contains($uid)",
+          ".write": "auth != null && newData.exists() && (($uid === auth.uid && ($pairId.beginsWith(auth.uid + '_') || $pairId.endsWith('_' + auth.uid))) || $pairId === $uid + '_' + auth.uid || $pairId === auth.uid + '_' + $uid)",
           ".validate": "newData.hasChildren(['text', 'senderUid', 'createdAt', 'messageId'])",
           "text": {
             ".validate": "newData.isString() && newData.val().length <= 4000"
           },
           "senderUid": {
-            ".validate": "newData.isString()"
+            ".validate": "newData.val() === auth.uid"
           },
           "senderName": {
             ".validate": "newData.isString()"
