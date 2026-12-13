@@ -21,6 +21,70 @@
           ".validate": "newData.isNumber() || newData.val() === null"
         }
       }
+    },
+
+    "messages": {
+      "$pairId": {
+        ".read": "auth != null && $pairId.contains(auth.uid)",
+        "$messageId": {
+          ".write": "auth != null && $pairId.contains(auth.uid)",
+          ".validate": "newData.hasChildren(['senderUid', 'text', 'createdAt'])",
+          "senderUid": {
+            ".validate": "newData.isString() && (newData.val() === auth.uid || newData.val() === data.val())"
+          },
+          "text": {
+            ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 4000"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "readBy": {
+            "$uid": {
+              ".validate": "newData.isNumber()"
+            }
+          },
+          "replyTo": {
+            ".validate": "newData.hasChildren(['messageId', 'senderUid', 'text'])",
+            "messageId": { ".validate": "newData.isString()" },
+            "senderUid": { ".validate": "newData.isString()" },
+            "text": {
+              ".validate": "newData.isString() && newData.val().length <= 4000"
+            },
+            "$other": { ".validate": false }
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
+    },
+
+    "userChats": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        "$pairId": {
+          ".write": "auth != null && $pairId.contains(auth.uid) && $pairId.contains($uid)",
+          ".validate": "newData.hasChildren(['text', 'senderUid', 'createdAt', 'messageId'])",
+          "text": {
+            ".validate": "newData.isString() && newData.val().length <= 4000"
+          },
+          "senderUid": {
+            ".validate": "newData.isString()"
+          },
+          "senderName": {
+            ".validate": "newData.isString()"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "messageId": {
+            ".validate": "newData.isString()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
     }
   }
 }

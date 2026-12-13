@@ -31,24 +31,46 @@ export type Friendship = {
    * `canSend(friendship, uid)` = addedBy[uid] is a Timestamp.
    */
   addedBy?: Record<string, Timestamp | null>;
-  lastMessage?: {
-    text: string;
-    senderUid: string;
-    createdAt: Timestamp;
-    /** Optional id of the source message — used as a dedup key for notifications.
-     * Older docs written before this field was added may omit it; callers should
-     * fall back to (sender, text, createdAt) when missing. */
-    messageId?: string;
-  };
   createdAt: Timestamp;
+};
+
+/**
+ * Inline snapshot of the message being replied to. Stored on the reply itself
+ * so the quote renders even when the original has scrolled out of the loaded
+ * window. `text` is capped when written (see sendMessageWithId).
+ */
+export type ReplyTo = {
+  messageId: string;
+  senderUid: string;
+  text: string;
 };
 
 export type Message = {
   id: string;
   senderUid: string;
   text: string;
-  createdAt: Timestamp;
-  readBy: Record<string, Timestamp>;
+  /** RTDB server timestamp, resolved to epoch milliseconds. */
+  createdAt: number;
+  /** uid -> epoch millis the message was read by that user. */
+  readBy: Record<string, number>;
+  /** Present when this message is a reply to an earlier one. */
+  replyTo?: ReplyTo;
+};
+
+/**
+ * Per-conversation summary stored at `userChats/{uid}/{pairId}` in RTDB.
+ * Written for BOTH participants on every send, so the chat list and the
+ * global new-message notifications can each work off a single RTDB listener
+ * per user instead of one listener per conversation.
+ */
+export type LastMessage = {
+  text: string;
+  senderUid: string;
+  /** Display name of the sender — denormalized so notifications need no extra lookup. */
+  senderName: string;
+  createdAt: number;
+  /** Id of the source message — stable dedup key for notifications. */
+  messageId: string;
 };
 
 export function pairIdOf(a: string, b: string): string {

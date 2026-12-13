@@ -169,9 +169,11 @@ export function subscribeFriendships(
     const items = snap.docs.map(
       (d) => ({ id: d.id, ...(d.data() as Omit<Friendship, "id">) }) as Friendship,
     );
+    // Default order by friendship age (newest first). The chat list re-sorts
+    // by last-message time once the RTDB `userChats` summaries arrive.
     items.sort((a, b) => {
-      const ta = a.lastMessage?.createdAt?.toMillis?.() ?? a.createdAt?.toMillis?.() ?? 0;
-      const tb = b.lastMessage?.createdAt?.toMillis?.() ?? b.createdAt?.toMillis?.() ?? 0;
+      const ta = a.createdAt?.toMillis?.() ?? 0;
+      const tb = b.createdAt?.toMillis?.() ?? 0;
       return tb - ta;
     });
     cb(items);

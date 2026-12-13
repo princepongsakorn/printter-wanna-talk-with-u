@@ -1,81 +1,102 @@
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
+  limitToLast,
+  onValue,
+  orderByKey,
+  push,
   query,
+  ref,
   serverTimestamp,
-  setDoc,
-  updateDoc,
-} from "firebase/firestore";
+  update,
+} from "firebase/database";
 import type { User } from "firebase/auth";
-import { db } from "./firebase";
-import { pairIdOf, type Message } from "./types";
+import { rtdb } from "./firebase";
+import { pairIdOf, type LastMessage, type Message, type ReplyTo } from "./types";
 
 /**
- * Generate a new message doc reference with a client-side ID. Used for the
- * optimistic-send pattern: we want to know the message's final ID *before*
- * the network round-trip so the UI can render a pending bubble immediately
- * and dedup against the server snapshot when it arrives.
+ * Chat data lives entirely in the Realtime Database:
+ *
+ *   messages/{pairId}/{messageId}   the message ({senderUid,text,createdAt,readBy})
+ *   userChats/{uid}/{pairId}        per-user conversation summary (LastMessage)
+ *
+ * RTDB was chosen over Firestore because its WebSocket transport + aggressive
+ * reconnection survive the restrictive/proxied networks this app targets,
+ * whereas Firestore's WebChannel transport silently wedged on them. Presence
+ * and typing already used RTDB and never had the problem.
  */
-export function newMessageRef(pairId: string) {
-  return doc(collection(db, "chats", pairId, "messages"));
+
+/**
+ * Generate a message id up-front, with no network round-trip. RTDB `push`
+ * keys are chronologically sortable, so ordering by key === ordering by
+ * creation time. The caller needs the id *before* the write so the
+ * optimistic-send UI can render a pending bubble and later dedup it against
+ * the live snapshot.
+ */
+export function newMessageId(pairId: string): string {
+  return push(ref(rtdb, `messages/${pairId}`)).key as string;
 }
 
 /**
- * Send a message with a pre-generated ID. The caller is expected to have
- * already added an optimistic placeholder with the same id so the UI shows
- * "กำลังส่ง" without waiting on the network. On resolve, the Firestore
- * snapshot listener will pick up the real doc and the placeholder is
- * removed by the caller.
+ * Send a message with a pre-generated id.
  *
- * Throws on permission-denied / offline-write-failure so the caller can
- * surface a "ส่งไม่สำเร็จ" state.
+ * A single atomic root `update` writes three locations at once:
+ *   - messages/{pairId}/{id}        the message itself
+ *   - userChats/{me}/{pairId}       my chat-list summary
+ *   - userChats/{other}/{pairId}    their chat-list summary + notification source
+ *
+ * One round-trip, all-or-nothing. RTDB queues the write while offline and
+ * replays it on reconnect, so the message still lands on flaky networks.
+ *
+ * Rejects on permission-denied so the caller can surface "ส่งไม่สำเร็จ".
  */
 export async function sendMessageWithId(
   me: User,
   otherUid: string,
   messageId: string,
   text: string,
+  replyTo?: ReplyTo,
 ): Promise<void> {
   const trimmed = text.trim();
   if (!trimmed) return;
   const pairId = pairIdOf(me.uid, otherUid);
+  const senderName = me.displayName ?? me.email?.split("@")[0] ?? "เพื่อน";
+  const ts = serverTimestamp();
 
-  await setDoc(doc(db, "chats", pairId, "messages", messageId), {
+  const message: Record<string, unknown> = {
     senderUid: me.uid,
     text: trimmed,
-    createdAt: serverTimestamp(),
-    readBy: { [me.uid]: serverTimestamp() },
-  });
+    createdAt: ts,
+    readBy: { [me.uid]: ts },
+  };
+  if (replyTo) {
+    // Store a trimmed snapshot — enough for the quote preview, small payload.
+    message.replyTo = {
+      messageId: replyTo.messageId,
+      senderUid: replyTo.senderUid,
+      text: replyTo.text.slice(0, 280),
+    };
+  }
+  const meta = {
+    text: trimmed,
+    senderUid: me.uid,
+    senderName,
+    createdAt: ts,
+    messageId,
+  };
 
-  // Update friendship lastMessage. Non-critical - do not await.
-  updateDoc(doc(db, "friendships", pairId), {
-    lastMessage: {
-      text: trimmed,
-      senderUid: me.uid,
-      createdAt: serverTimestamp(),
-      messageId,
-    },
-  }).catch((err) => console.warn("lastMessage update failed", err));
+  await update(ref(rtdb), {
+    [`messages/${pairId}/${messageId}`]: message,
+    [`userChats/${me.uid}/${pairId}`]: meta,
+    [`userChats/${otherUid}/${pairId}`]: meta,
+  });
 }
 
 /**
  * Subscribe to the most recent `msgLimit` messages in a chat. The callback
- * receives messages in ASCENDING order (oldest first, newest last), plus a
- * boolean `reachedTop` telling the caller whether the subscription has
- * already covered the entire history (i.e. no older messages exist).
+ * receives messages in ASCENDING order (oldest first), plus `reachedTop` —
+ * true when fewer than `msgLimit` messages exist (whole history loaded).
  *
- * Pagination strategy: we query with `orderBy("createdAt", "desc")` + a
- * `limit(msgLimit)`, then reverse in-memory. To load older messages the
- * caller bumps `msgLimit` and re-subscribes — which keeps realtime updates
- * flowing for every currently-visible message (important for read
- * receipts and edits), at the cost of a single Firestore re-subscribe per
- * "load older" action.
- *
- * `reachedTop === true` when Firestore returned fewer than `msgLimit`
- * documents, which means we've already loaded the entire chat history.
+ * Pagination: to load older messages the caller bumps `msgLimit` and
+ * re-subscribes; `limitToLast` simply serves a larger trailing window.
  */
 export function subscribeMessages(
   pairId: string,
@@ -83,32 +104,65 @@ export function subscribeMessages(
   msgLimit = 30,
 ): () => void {
   const q = query(
-    collection(db, "chats", pairId, "messages"),
-    orderBy("createdAt", "desc"),
-    limit(msgLimit),
+    ref(rtdb, `messages/${pairId}`),
+    orderByKey(),
+    limitToLast(msgLimit),
   );
-  return onSnapshot(q, (snap) => {
-    const items = snap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Message, "id">) }) as Message)
-      .reverse();
-    const reachedTop = snap.docs.length < msgLimit;
-    cb(items, reachedTop);
+  return onValue(q, (snap) => {
+    const items: Message[] = [];
+    snap.forEach((child) => {
+      const v = (child.val() ?? {}) as Partial<Message>;
+      const msg: Message = {
+        id: child.key as string,
+        senderUid: typeof v.senderUid === "string" ? v.senderUid : "",
+        text: typeof v.text === "string" ? v.text : "",
+        createdAt: typeof v.createdAt === "number" ? v.createdAt : 0,
+        readBy: (v.readBy as Record<string, number>) ?? {},
+      };
+      if (v.replyTo && typeof v.replyTo === "object") {
+        msg.replyTo = v.replyTo as ReplyTo;
+      }
+      items.push(msg);
+    });
+    // snap.forEach iterates in query order (orderByKey asc) — already chronological.
+    cb(items, items.length < msgLimit);
   });
 }
 
+/**
+ * Subscribe to the current user's conversation summaries — ONE RTDB listener
+ * covering every chat, keyed by pairId. Powers both the chat list and the
+ * global new-message notifications, so neither needs a per-conversation
+ * listener.
+ */
+export function subscribeUserChats(
+  uid: string,
+  cb: (metas: Record<string, LastMessage>) => void,
+): () => void {
+  return onValue(ref(rtdb, `userChats/${uid}`), (snap) => {
+    const out: Record<string, LastMessage> = {};
+    snap.forEach((child) => {
+      out[child.key as string] = child.val() as LastMessage;
+    });
+    cb(out);
+  });
+}
+
+/**
+ * Mark the given messages as read by `myUid` (best-effort). One multi-path
+ * update stamps `readBy/{myUid}` on every id at once.
+ */
 export async function markRead(
   myUid: string,
   pairId: string,
   messageIds: string[],
 ): Promise<void> {
   if (messageIds.length === 0) return;
-  await Promise.all(
-    messageIds.map((id) =>
-      updateDoc(doc(db, "chats", pairId, "messages", id), {
-        [`readBy.${myUid}`]: serverTimestamp(),
-      }).catch(() => {
-        /* swallow - best effort */
-      }),
-    ),
-  );
+  const updates: Record<string, unknown> = {};
+  for (const id of messageIds) {
+    updates[`messages/${pairId}/${id}/readBy/${myUid}`] = serverTimestamp();
+  }
+  await update(ref(rtdb), updates).catch(() => {
+    /* best-effort — read receipts are non-critical */
+  });
 }
