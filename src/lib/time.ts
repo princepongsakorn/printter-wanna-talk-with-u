@@ -1,20 +1,33 @@
-import type { Timestamp } from "firebase/firestore";
+/**
+ * Timestamp formatting helpers.
+ *
+ * All inputs are epoch milliseconds (`number`) — messages and chat summaries
+ * now come from RTDB, whose server timestamps resolve to plain numbers. For
+ * Firestore `Timestamp` values (e.g. `friendship.createdAt`) callers convert
+ * with `.toMillis()` before passing in.
+ */
 
-export function formatTime(ts: Timestamp | undefined): string {
-  if (!ts?.toDate) return "";
-  const d = ts.toDate();
-  return d.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
+function sameCalendarDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
 }
 
-export function formatChatListTimestamp(ts: Timestamp | undefined): string {
-  if (!ts?.toDate) return "";
-  const d = ts.toDate();
+export function formatTime(ms: number | undefined): string {
+  if (ms == null) return "";
+  return new Date(ms).toLocaleTimeString("th-TH", {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatChatListTimestamp(ms: number | undefined): string {
+  if (ms == null) return "";
+  const d = new Date(ms);
   const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
+  if (sameCalendarDay(d, now)) {
     return d.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
   }
   const diffMs = now.getTime() - d.getTime();
@@ -26,35 +39,25 @@ export function formatChatListTimestamp(ts: Timestamp | undefined): string {
 }
 
 export function shouldShowDateSeparator(
-  prev: Timestamp | undefined,
-  curr: Timestamp | undefined,
+  prev: number | undefined,
+  curr: number | undefined,
 ): boolean {
-  if (!curr?.toDate) return false;
-  if (!prev?.toDate) return true;
-  const a = prev.toDate();
-  const b = curr.toDate();
-  return (
-    a.getFullYear() !== b.getFullYear() ||
-    a.getMonth() !== b.getMonth() ||
-    a.getDate() !== b.getDate()
-  );
+  if (curr == null) return false;
+  if (prev == null) return true;
+  return !sameCalendarDay(new Date(prev), new Date(curr));
 }
 
-export function formatDateSeparator(ts: Timestamp | undefined): string {
-  if (!ts?.toDate) return "";
-  const d = ts.toDate();
+export function formatDateSeparator(ms: number | undefined): string {
+  if (ms == null) return "";
+  const d = new Date(ms);
   const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return "วันนี้";
+  if (sameCalendarDay(d, now)) return "วันนี้";
   const yest = new Date(now);
   yest.setDate(yest.getDate() - 1);
-  const isYesterday =
-    d.getFullYear() === yest.getFullYear() &&
-    d.getMonth() === yest.getMonth() &&
-    d.getDate() === yest.getDate();
-  if (isYesterday) return "เมื่อวาน";
-  return d.toLocaleDateString("th-TH", { day: "numeric", month: "short", year: "numeric" });
+  if (sameCalendarDay(d, yest)) return "เมื่อวาน";
+  return d.toLocaleDateString("th-TH", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }

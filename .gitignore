@@ -24,3 +24,6 @@ npm-debug.log*
 firebase-debug.log
 firestore-debug.log
 ui-debug.log
+
+# Service account key — used by scripts/migrate-to-rtdb.mjs. NEVER commit this.
+service-account.json

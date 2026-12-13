@@ -1,17 +1,22 @@
 import { useEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 import type { User } from "firebase/auth";
-import { otherUidOf, subscribeFriendships } from "../lib/friends";
+import { subscribeUserChats } from "../lib/chat";
 import { canShowNotification, showNotification } from "../lib/notifications";
 
 /**
- * Global listener: watches `friendships` and pops a browser notification
- * whenever a new incoming message (from another user) arrives while the
- * app is either hidden, unfocused, or viewing a different conversation.
+ * Global listener: watches the current user's `userChats` node in RTDB and
+ * pops a browser notification whenever a new incoming message (from the other
+ * person) arrives while the app is hidden, unfocused, or viewing a different
+ * conversation.
  *
- * The very first snapshot is treated as "initial state" — we seed the
- * seen-map without firing notifications so the user never sees a flood
- * of historical messages on page load.
+ * `userChats/{uid}` is a single RTDB node holding one summary per
+ * conversation, so this is ONE listener regardless of how many chats the
+ * user has — and each summary already carries `senderName`, so no extra
+ * lookup is needed to title the notification.
+ *
+ * The first snapshot is treated as "initial state": we seed the seen-map
+ * without firing notifications so the user isn't flooded on page load.
  */
 export function useMessageNotifications(user: User | null): void {
   const location = useLocation();
@@ -31,38 +36,29 @@ export function useMessageNotifications(user: User | null): void {
     initializedRef.current = false;
     if (!user) return;
 
-    const unsub = subscribeFriendships(user.uid, (friendships) => {
+    const unsub = subscribeUserChats(user.uid, (metas) => {
       const firstPass = !initializedRef.current;
-      for (const f of friendships) {
-        const last = f.lastMessage;
-        if (!last) continue;
-        // Older docs may not have messageId — fall back to a stable key
-        // derived from sender + text + createdAt millis.
-        const key =
-          (last as { messageId?: string }).messageId ??
-          `${last.senderUid}:${last.text}:${last.createdAt?.toMillis?.() ?? 0}`;
-        const prev = lastSeenRef.current.get(f.id);
+      for (const [pairId, meta] of Object.entries(metas)) {
+        if (!meta) continue;
+        const key = meta.messageId;
+        const prev = lastSeenRef.current.get(pairId);
         if (prev === key) continue;
-        lastSeenRef.current.set(f.id, key);
+        lastSeenRef.current.set(pairId, key);
 
         if (firstPass) continue;
-        if (last.senderUid === user.uid) continue;
+        if (meta.senderUid === user.uid) continue;
 
-        const pairUrl = `/chat/${f.id}`;
+        const pairUrl = `/chat/${pairId}`;
         const viewingThis = currentPathRef.current === pairUrl;
         const focused = typeof document !== "undefined" && !document.hidden;
         if (viewingThis && focused) continue;
 
         if (!canShowNotification()) continue;
 
-        const otherUid = otherUidOf(f, user.uid);
-        const other = f.userInfo?.[otherUid];
-        const title = other?.displayName ?? other?.email ?? "เพื่อน";
-
         showNotification({
-          title,
-          body: last.text,
-          tag: f.id,
+          title: meta.senderName || "เพื่อน",
+          body: meta.text,
+          tag: pairId,
           url: pairUrl,
         });
       }

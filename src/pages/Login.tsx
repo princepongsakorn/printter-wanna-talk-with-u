@@ -88,7 +88,8 @@ export function LoginPage() {
   const submitting = submittingGoogle || submittingAnon || submittingEmail;
 
   return (
-    <div className="flex min-h-full items-center justify-center p-6 safe-top safe-bottom">
+    <main className="h-full overflow-y-auto safe-top safe-bottom">
+    <div className="flex min-h-full items-center justify-center p-4">
       <div className="w-full max-w-sm rounded-2xl bg-white p-8 shadow-sm ring-1 ring-slate-200 dark:bg-slate-900 dark:ring-slate-800">
         <div className="mb-6 flex flex-col items-center text-center">
           <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-500 text-white">
@@ -110,8 +111,8 @@ export function LoginPage() {
           <span className="flex-1 text-sm text-slate-700 dark:text-slate-300">
             ให้ระบบจำการเข้าสู่ระบบ
           </span>
-          <span className="text-[11px] text-slate-400 dark:text-slate-500">
-            {keepLoggedIn ? "อยู่ข้ามการปิด tab" : "หายเมื่อปิด tab"}
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            {keepLoggedIn ? "ไม่ต้องล็อกอินใหม่" : "ออกเมื่อปิดแท็บ"}
           </span>
         </label>
 
@@ -123,11 +124,11 @@ export function LoginPage() {
         >
           <GoogleIcon className="h-5 w-5" />
           <span>
-            {submittingGoogle ? "กำลังเข้าสู่ระบบ..." : "ดำเนินการต่อด้วย Google"}
+            {submittingGoogle ? "กำลังเข้าสู่ระบบ…" : "ดำเนินการต่อด้วย Google"}
           </span>
         </button>
 
-        <div className="my-6 flex items-center gap-3 text-xs text-slate-400 dark:text-slate-500">
+        <div className="my-6 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
           <div className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />
           <span>หรือ</span>
           <div className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />
@@ -136,11 +137,12 @@ export function LoginPage() {
         <div className="mb-3 flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
           <button
             type="button"
+            aria-pressed={emailMode === "signin"}
             onClick={() => {
               setEmailMode("signin");
               setError(null);
             }}
-            className={`flex-1 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            className={`flex-1 min-h-11 rounded-lg px-3 text-sm font-medium transition-colors ${
               emailMode === "signin"
                 ? "bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-slate-100"
                 : "text-slate-500 dark:text-slate-400"
@@ -150,11 +152,12 @@ export function LoginPage() {
           </button>
           <button
             type="button"
+            aria-pressed={emailMode === "signup"}
             onClick={() => {
               setEmailMode("signup");
               setError(null);
             }}
-            className={`flex-1 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+            className={`flex-1 min-h-11 rounded-lg px-3 text-sm font-medium transition-colors ${
               emailMode === "signup"
                 ? "bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-slate-100"
                 : "text-slate-500 dark:text-slate-400"
@@ -167,8 +170,11 @@ export function LoginPage() {
         <form onSubmit={handleEmailSubmit} className="space-y-2">
           <input
             type="text"
+            name="username"
+            aria-label="อีเมล หรือ username"
+            spellCheck={false}
             inputMode="email"
-            autoComplete={emailMode === "signup" ? "username" : "username"}
+            autoComplete="username"
             autoCapitalize="none"
             autoCorrect="off"
             required
@@ -179,6 +185,8 @@ export function LoginPage() {
           />
           <input
             type="password"
+            name="password"
+            aria-label="รหัสผ่าน"
             autoComplete={emailMode === "signup" ? "new-password" : "current-password"}
             required
             minLength={6}
@@ -190,6 +198,9 @@ export function LoginPage() {
           {emailMode === "signup" && (
             <input
               type="text"
+              name="displayName"
+              aria-label="ชื่อที่แสดง"
+              autoComplete="nickname"
               maxLength={30}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
@@ -199,25 +210,25 @@ export function LoginPage() {
           )}
           <button
             type="submit"
-            disabled={submitting || !email || !password}
-            className="w-full rounded-xl bg-brand-500 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60 dark:shadow-none"
+            disabled={submitting}
+            className="w-full rounded-xl bg-brand-700 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-800 disabled:opacity-60 dark:shadow-none"
           >
             {submittingEmail
               ? emailMode === "signup"
-                ? "กำลังสมัคร..."
-                : "กำลังเข้าสู่ระบบ..."
+                ? "กำลังสมัคร…"
+                : "กำลังเข้าสู่ระบบ…"
               : emailMode === "signup"
                 ? "สมัครสมาชิก"
                 : "เข้าสู่ระบบ"}
           </button>
           {emailMode === "signup" && (
-            <p className="pt-1 text-[11px] text-slate-400 dark:text-slate-500">
+            <p className="pt-1 text-xs text-slate-500 dark:text-slate-400">
               username: a-z, 0-9, _ . - ความยาว 3–20 ตัว (หรือจะใช้อีเมลก็ได้)
             </p>
           )}
         </form>
 
-        <div className="my-6 flex items-center gap-3 text-xs text-slate-400 dark:text-slate-500">
+        <div className="my-6 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
           <div className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />
           <span>หรือ</span>
           <div className="h-px flex-1 bg-slate-200 dark:bg-slate-700" />
@@ -229,6 +240,8 @@ export function LoginPage() {
           </label>
           <input
             id="nickname"
+            name="nickname"
+            autoComplete="off"
             type="text"
             required
             maxLength={30}
@@ -239,13 +252,13 @@ export function LoginPage() {
           />
           <button
             type="submit"
-            disabled={submitting || !nickname.trim()}
+            disabled={submitting}
             className="w-full rounded-xl bg-slate-900 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-slate-800 disabled:opacity-60 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
           >
-            {submittingAnon ? "กำลังเข้าใช้..." : "เข้าใช้โดยไม่ต้องล็อกอิน"}
+            {submittingAnon ? "กำลังเข้าใช้…" : "เข้าใช้โดยไม่ต้องล็อกอิน"}
           </button>
-          <p className="text-xs text-slate-400 dark:text-slate-500">
-            session จะหายเมื่อปิด tab — เหมาะสำหรับการใช้งานชั่วคราว
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            บัญชีนี้จะหายเมื่อปิดแท็บ — เหมาะกับการใช้ครั้งเดียว
           </p>
         </form>
 
@@ -256,6 +269,7 @@ export function LoginPage() {
         )}
       </div>
     </div>
+    </main>
   );
 }
 

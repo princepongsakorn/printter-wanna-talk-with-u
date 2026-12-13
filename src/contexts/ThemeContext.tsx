@@ -44,7 +44,7 @@ function applyDomClass(resolved: "light" | "dark") {
   el.classList.toggle("dark", resolved === "dark");
   // Align the iOS status-bar / Android chrome color with the app bg.
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.content = resolved === "dark" ? "#020617" : "#0ea5e9";
+  if (meta) meta.content = resolved === "dark" ? "#0f172a" : "#ffffff";
 }
 
 /**

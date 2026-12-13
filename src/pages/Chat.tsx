@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { doc, onSnapshot, type Timestamp } from "firebase/firestore";
+import { doc, onSnapshot } from "firebase/firestore";
 import { useAuth } from "../contexts/AuthContext";
 import { db } from "../lib/firebase";
-import { markRead, newMessageRef, sendMessageWithId, subscribeMessages } from "../lib/chat";
+import { markRead, newMessageId, sendMessageWithId, subscribeMessages } from "../lib/chat";
 import { acceptFriendship, otherUidOf } from "../lib/friends";
 import {
   formatLastSeen,
@@ -11,7 +11,13 @@ import {
   type PresenceState,
 } from "../lib/presence";
 import { createTypingController, subscribeTyping } from "../lib/typing";
-import { canSend, hasAccepted, type Friendship, type Message } from "../lib/types";
+import {
+  canSend,
+  hasAccepted,
+  type Friendship,
+  type Message,
+  type ReplyTo,
+} from "../lib/types";
 import {
   formatDateSeparator,
   formatTime,
@@ -19,13 +25,14 @@ import {
 } from "../lib/time";
 import { Avatar } from "../components/Avatar";
 import { Spinner } from "../components/Spinner";
+import { SwipeToReply } from "../components/SwipeToReply";
 
 const PAGE_SIZE = 30;
 
 /**
  * A pending (optimistic) outgoing message that hasn't yet been confirmed by
- * the Firestore snapshot. Carries the same shape as Message but with optional
- * server fields and an extra `pending` discriminator.
+ * the snapshot. Carries the same shape as Message but with optional server
+ * fields and an extra `status` discriminator.
  */
 type PendingMessage = {
   id: string;
@@ -35,6 +42,7 @@ type PendingMessage = {
    * timestamp resolves. Not persisted. */
   localCreatedAt: number;
   status: "sending" | "failed";
+  replyTo?: ReplyTo;
 };
 
 /**
@@ -45,8 +53,10 @@ type DisplayMessage = {
   id: string;
   senderUid: string;
   text: string;
-  createdAt?: Timestamp;
-  readBy?: Record<string, Timestamp>;
+  /** Epoch millis (RTDB server timestamp). Absent on pending placeholders. */
+  createdAt?: number;
+  readBy?: Record<string, number>;
+  replyTo?: ReplyTo;
   pending?: { status: "sending" | "failed" };
 };
 
@@ -67,15 +77,28 @@ export function ChatPage() {
   const [error, setError] = useState<string | null>(null);
   const [otherPresence, setOtherPresence] = useState<PresenceState | null>(null);
   const [otherIsTyping, setOtherIsTyping] = useState(false);
+  // The message currently selected to reply to (shown above the composer).
+  const [replyTarget, setReplyTarget] = useState<DisplayMessage | null>(null);
+  // Briefly flashed after tapping a quote to jump to the original message.
+  const [highlightId, setHighlightId] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const typingRef = useRef<ReturnType<typeof createTypingController> | null>(null);
   // When we bump msgLimit to load older, we record the scrollHeight BEFORE the
   // prepend fires so the next render can restore scrollTop such that the user
   // stays on the same visible message. Cleared after the adjustment applies.
   const pendingScrollAnchorRef = useRef<number | null>(null);
   const prevMessagesRef = useRef<DisplayMessage[]>([]);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight + 2}px`;
+  }, [input]);
 
   // Subscribe to friendship doc to get other user info + validate access
   useEffect(() => {
@@ -113,6 +136,8 @@ export function ChatPage() {
     setMessages([]);
     setLoadingMessages(true);
     setPending([]);
+    setReplyTarget(null);
+    setHighlightId(null);
     prevMessagesRef.current = [];
     pendingScrollAnchorRef.current = null;
   }, [pairId]);
@@ -145,11 +170,13 @@ export function ChatPage() {
         text: m.text,
         createdAt: m.createdAt,
         readBy: m.readBy,
+        replyTo: m.replyTo,
       })),
       ...pendingNotInServer.map((p) => ({
         id: p.id,
         senderUid: p.senderUid,
         text: p.text,
+        replyTo: p.replyTo,
         pending: { status: p.status },
       })),
     ];
@@ -209,10 +236,24 @@ export function ChatPage() {
     }
   }, [displayMessages]);
 
+  // A failed send adds Retry/Discard under the last bubble — keep them in view.
+  useLayoutEffect(() => {
+    if (pending.some((p) => p.status === "failed")) {
+      endRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [pending]);
+
   // Typing bubble appears -> keep the view pinned to the bottom.
   useLayoutEffect(() => {
     if (otherIsTyping) endRef.current?.scrollIntoView({ behavior: "auto" });
   }, [otherIsTyping]);
+
+  // Clear the highlight timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   // Scroll-up trigger for loading older messages.
   const handleScroll = () => {
@@ -287,7 +328,7 @@ export function ChatPage() {
     return (
       <div className="flex h-full flex-col items-center justify-center p-8 text-center">
         <p className="text-slate-500 dark:text-slate-400">ไม่พบห้องแชทนี้</p>
-        <Link to="/" className="mt-4 text-brand-600 hover:underline dark:text-brand-500">
+        <Link to="/" className="mt-4 text-brand-700 hover:underline dark:text-sky-400">
           กลับไปหน้าแชท
         </Link>
       </div>
@@ -302,23 +343,31 @@ export function ChatPage() {
     setInput("");
     typingRef.current?.stop();
 
+    // Capture and clear the reply target before the async send.
+    const reply: ReplyTo | undefined = replyTarget
+      ? {
+          messageId: replyTarget.id,
+          senderUid: replyTarget.senderUid,
+          text: replyTarget.text,
+        }
+      : undefined;
+    setReplyTarget(null);
+
     // Optimistic insert: the bubble appears immediately with status
     // "กำลังส่ง". The send button re-enables instantly because it is gated
-    // only by `input` content — never by an in-flight request. This is the
-    // fix for the bug where the button stayed disabled while a slow network
-    // request was in flight.
-    const ref = newMessageRef(pairId);
-    const id = ref.id;
+    // only by `input` content — never by an in-flight request.
+    const id = newMessageId(pairId);
     const placeholder: PendingMessage = {
       id,
       senderUid: user.uid,
       text,
       localCreatedAt: Date.now(),
       status: "sending",
+      replyTo: reply,
     };
     setPending((prev) => [...prev, placeholder]);
 
-    sendMessageWithId(user, otherUid, id, text).catch((err) => {
+    sendMessageWithId(user, otherUid, id, text, reply).catch((err) => {
       console.warn("send failed", err);
       setPending((prev) =>
         prev.map((p) => (p.id === id ? { ...p, status: "failed" } : p)),
@@ -332,16 +381,37 @@ export function ChatPage() {
     setPending((prev) =>
       prev.map((p) => (p.id === id ? { ...p, status: "sending" } : p)),
     );
-    sendMessageWithId(user, otherUid, id, target.text).catch((err) => {
-      console.warn("retry failed", err);
-      setPending((prev) =>
-        prev.map((p) => (p.id === id ? { ...p, status: "failed" } : p)),
-      );
-    });
+    sendMessageWithId(user, otherUid, id, target.text, target.replyTo).catch(
+      (err) => {
+        console.warn("retry failed", err);
+        setPending((prev) =>
+          prev.map((p) => (p.id === id ? { ...p, status: "failed" } : p)),
+        );
+      },
+    );
   };
 
   const handleDiscardPending = (id: string) => {
     setPending((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  // Swiping a bubble selects it as the reply target and focuses the composer.
+  const handleStartReply = (m: DisplayMessage) => {
+    setReplyTarget(m);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  // Tapping a quote scrolls to the original message and flashes it.
+  const handleJumpTo = (messageId: string) => {
+    const el = document.getElementById(`msg-${messageId}`);
+    if (!el) return; // original is outside the loaded window — ignore
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "center" });
+    setHighlightId(messageId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightId((cur) => (cur === messageId ? null : cur));
+    }, 1600);
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -374,7 +444,7 @@ export function ChatPage() {
           <button
             type="button"
             onClick={() => navigate("/")}
-            className="rounded-full p-2 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="flex h-11 w-11 items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
             aria-label="ย้อนกลับ"
           >
             <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -389,7 +459,7 @@ export function ChatPage() {
           </div>
           <div className="min-w-0 flex-1 leading-tight">
             <div className="flex items-center gap-1.5">
-              <span className="truncate font-semibold">{otherName}</span>
+              <h1 className="truncate font-semibold">{otherName}</h1>
               {otherIsAnon && <StatusChip tone="slate">anonymous</StatusChip>}
               {iCanSend && !theyAccepted && (
                 <StatusChip tone="amber">ยังไม่ได้รับเพื่อน</StatusChip>
@@ -409,14 +479,16 @@ export function ChatPage() {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-3 py-4"
+        role="log"
+        aria-label="ข้อความ"
+        className="flex-1 overflow-y-auto overscroll-contain px-3 py-4"
       >
         {loadingMessages ? (
           <div className="flex h-full items-center justify-center">
             <Spinner />
           </div>
         ) : displayMessages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center text-slate-400 dark:text-slate-500">
+          <div className="flex h-full flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
             <p className="text-sm">ยังไม่มีข้อความ ทักทายกันได้เลย</p>
           </div>
         ) : (
@@ -426,7 +498,7 @@ export function ChatPage() {
                 <Spinner className="h-4 w-4 border-[1.5px]" />
               </div>
             ) : reachedTop ? (
-              <div className="py-2 text-center text-[11px] text-slate-400 dark:text-slate-500">
+              <div className="py-2 text-center text-xs text-slate-500 dark:text-slate-400">
                 จุดเริ่มต้นของการสนทนา
               </div>
             ) : null}
@@ -434,8 +506,13 @@ export function ChatPage() {
               messages={displayMessages}
               myUid={user.uid}
               otherUid={otherUid}
+              otherName={otherName}
+              canReply={iCanSend}
+              highlightId={highlightId}
               onRetry={handleRetry}
               onDiscard={handleDiscardPending}
+              onStartReply={handleStartReply}
+              onJump={handleJumpTo}
             />
           </>
         )}
@@ -454,25 +531,57 @@ export function ChatPage() {
           onSubmit={handleSend}
           className="sticky bottom-0 border-t border-slate-100 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900"
         >
+          {replyTarget && (
+            <div className="mb-2 flex items-stretch gap-2 rounded-xl bg-slate-100 px-2 py-1.5 dark:bg-slate-800">
+              <span className="w-[3px] shrink-0 rounded-full bg-brand-500" />
+              <div className="min-w-0 flex-1 py-0.5">
+                <div className="text-xs font-semibold text-brand-700 dark:text-sky-400">
+                  ตอบกลับ{" "}
+                  {replyTarget.senderUid === user.uid ? "ตัวเอง" : otherName}
+                </div>
+                <div className="truncate text-xs text-slate-500 dark:text-slate-400">
+                  {replyTarget.text}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplyTarget(null)}
+                className="flex h-11 w-11 shrink-0 items-center justify-center self-center rounded-full text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-700"
+                aria-label="ยกเลิกการตอบกลับ"
+              >
+                <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 6L6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+          )}
           <div className="flex items-end gap-2">
             <textarea
+              ref={inputRef}
               value={input}
               onChange={handleInputChange}
               onBlur={() => typingRef.current?.stop()}
+              name="message"
+              aria-label="ข้อความ"
               onKeyDown={(e) => {
+                // Touch keyboards have no Shift+Enter, so Return adds a line there.
+                if (window.matchMedia("(pointer: coarse)").matches) return;
+                if (e.nativeEvent.isComposing) return;
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   handleSend(e as unknown as React.FormEvent);
                 }
               }}
               rows={1}
-              placeholder="พิมพ์ข้อความ..."
-              className="max-h-32 min-h-[42px] flex-1 resize-none rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-base outline-none ring-brand-500 focus:bg-white focus:ring-2 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-800"
+              placeholder="พิมพ์ข้อความ…"
+              className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-base outline-none ring-brand-500 focus:bg-white focus:ring-2 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-800"
             />
             <button
               type="submit"
+              // Keep the keyboard open when tapping send.
+              onPointerDown={(e) => e.preventDefault()}
               disabled={!input.trim()}
-              className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-full bg-brand-500 text-white shadow-sm transition hover:bg-brand-600 disabled:cursor-not-allowed disabled:opacity-40"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-brand-700 text-white shadow-sm transition-colors hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-40"
               aria-label="ส่ง"
             >
               <svg viewBox="0 0 24 24" className="h-5 w-5" fill="currentColor" aria-hidden>
@@ -492,9 +601,9 @@ export function ChatPage() {
             type="button"
             onClick={handleAccept}
             disabled={accepting}
-            className="w-full rounded-xl bg-brand-500 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60"
+            className="w-full rounded-xl bg-brand-700 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-800 disabled:opacity-60"
           >
-            {accepting ? "กำลังรับ..." : "รับเพื่อน"}
+            {accepting ? "กำลังรับ…" : "รับเพื่อน"}
           </button>
         </div>
       )}
@@ -517,10 +626,62 @@ function StatusChip({
         : "bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700";
   return (
     <span
-      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ${toneClass}`}
+      className={`shrink-0 rounded-full px-1.5 py-0.5 text-xs font-medium ring-1 ${toneClass}`}
     >
       {children}
     </span>
+  );
+}
+
+/**
+ * The faded quote block rendered inside a bubble that is a reply. Tapping it
+ * jumps to (and flashes) the original message.
+ */
+function ReplyQuote({
+  replyTo,
+  mine,
+  myUid,
+  otherName,
+  onJump,
+}: {
+  replyTo: ReplyTo;
+  mine: boolean;
+  myUid: string;
+  otherName: string;
+  onJump: (messageId: string) => void;
+}) {
+  const quotedMine = replyTo.senderUid === myUid;
+  const who = quotedMine ? "คุณ" : otherName;
+  return (
+    <button
+      type="button"
+      onClick={() => onJump(replyTo.messageId)}
+      className={`mb-1 flex w-full items-stretch gap-1.5 overflow-hidden rounded-md py-0.5 pl-1.5 pr-2 text-left ${
+        mine ? "bg-black/20" : "bg-slate-100 dark:bg-slate-700/70"
+      }`}
+    >
+      <span
+        className={`w-[3px] shrink-0 rounded-full ${
+          mine ? "bg-white/80" : "bg-sky-400"
+        }`}
+      />
+      <span className="min-w-0 py-0.5">
+        <span
+          className={`block text-xs font-semibold leading-tight ${
+            mine ? "text-white/90" : "text-brand-700 dark:text-sky-300"
+          }`}
+        >
+          {who}
+        </span>
+        <span
+          className={`block truncate text-[12px] leading-snug ${
+            mine ? "text-white/90" : "text-slate-500 dark:text-slate-400"
+          }`}
+        >
+          {replyTo.text}
+        </span>
+      </span>
+    </button>
   );
 }
 
@@ -528,14 +689,24 @@ function MessagesList({
   messages,
   myUid,
   otherUid,
+  otherName,
+  canReply,
+  highlightId,
   onRetry,
   onDiscard,
+  onStartReply,
+  onJump,
 }: {
   messages: DisplayMessage[];
   myUid: string;
   otherUid: string;
+  otherName: string;
+  canReply: boolean;
+  highlightId: string | null;
   onRetry: (id: string) => void;
   onDiscard: (id: string) => void;
+  onStartReply: (m: DisplayMessage) => void;
+  onJump: (messageId: string) => void;
 }) {
   return (
     <ul className="space-y-1">
@@ -550,6 +721,11 @@ function MessagesList({
         const readByOther = !!m.readBy?.[otherUid];
         const isPending = !!m.pending;
         const isFailed = m.pending?.status === "failed";
+        const isHighlighted = highlightId === m.id;
+        const showMeta =
+          !sameAsNext ||
+          isPending ||
+          (next?.createdAt ?? 0) - (m.createdAt ?? 0) > 5 * 60_000;
 
         // Status text for my own bubbles. Priority:
         //   failed  -> ส่งไม่สำเร็จ
@@ -563,8 +739,20 @@ function MessagesList({
           else if (isLastFromMe) statusLabel = readByOther ? "อ่านแล้ว" : "ส่งแล้ว";
         }
 
+        const bubbleTone = isMine
+          ? isFailed
+            ? "bg-rose-700 text-white"
+            : "bg-brand-700 text-white"
+          : "bg-white text-slate-900 dark:bg-slate-800 dark:text-slate-100";
+        // The highlight ring (jump-to-original flash) replaces the resting ring.
+        const ringClass = isHighlighted
+          ? "ring-2 ring-sky-400"
+          : isMine
+            ? ""
+            : "ring-1 ring-slate-200 dark:ring-slate-700";
+
         return (
-          <li key={m.id}>
+          <li key={m.id} id={`msg-${m.id}`}>
             {showDateSep && (
               <div className="my-3 flex items-center justify-center">
                 <span className="rounded-full bg-slate-200/70 px-3 py-1 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
@@ -572,40 +760,68 @@ function MessagesList({
                 </span>
               </div>
             )}
-            <div className={`flex ${isMine ? "justify-end" : "justify-start"}`}>
-              <div
-                className={`max-w-[80%] break-words px-3.5 py-2 text-[15px] leading-relaxed shadow-sm ${
-                  isMine
-                    ? isFailed
-                      ? "bg-rose-500 text-white"
-                      : "bg-brand-500 text-white"
-                    : "bg-white text-slate-900 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:ring-slate-700"
-                } ${isPending && !isFailed ? "opacity-70" : ""} ${bubbleRadius(isMine, sameAsPrev, sameAsNext)}`}
+            <div
+              className={`group relative flex items-center gap-1 ${isMine ? "flex-row-reverse" : ""}`}
+            >
+              <SwipeToReply
+                mine={isMine}
+                enabled={canReply && !isPending}
+                onReply={() => onStartReply(m)}
+                className="max-w-[80%]"
               >
-                <div className="whitespace-pre-wrap">{m.text}</div>
                 <div
-                  className={`mt-0.5 flex items-center gap-1 text-[10px] ${
-                    isMine ? "text-white/80 justify-end" : "text-slate-400 dark:text-slate-500"
-                  }`}
+                  className={`break-words px-3.5 py-2 text-base leading-relaxed shadow-sm transition-shadow ${bubbleTone} ${ringClass} ${
+                    isPending && !isFailed ? "opacity-70" : ""
+                  } ${bubbleRadius(isMine, sameAsPrev, sameAsNext)}`}
                 >
-                  <span>{formatTime(m.createdAt)}</span>
-                  {statusLabel && <span>{statusLabel}</span>}
+                  {m.replyTo && (
+                    <ReplyQuote
+                      replyTo={m.replyTo}
+                      mine={isMine}
+                      myUid={myUid}
+                      otherName={otherName}
+                      onJump={onJump}
+                    />
+                  )}
+                  <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div>
+                  {showMeta && (
+                  <div
+                    className={`mt-0.5 flex items-center gap-1 text-xs ${
+                      isMine ? "text-white/90 justify-end" : "text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    <span>{formatTime(m.createdAt)}</span>
+                    {statusLabel && <span>{statusLabel}</span>}
+                  </div>
+                  )}
                 </div>
-              </div>
+              </SwipeToReply>
+              {canReply && !isPending && (
+                // Swipe is the touch shortcut; this covers mouse, keyboard
+                // and screen readers.
+                <button
+                  type="button"
+                  onClick={() => onStartReply(m)}
+                  aria-label={`ตอบกลับ: ${m.text.slice(0, 40)}`}
+                  className="sr-only h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200 focus-visible:not-sr-only focus-visible:flex group-hover:[@media(hover:hover)]:not-sr-only group-hover:[@media(hover:hover)]:flex dark:text-slate-400 dark:hover:bg-slate-800"
+                >
+                  <span aria-hidden>↩</span>
+                </button>
+              )}
             </div>
             {isFailed && (
-              <div className="mt-1 flex justify-end gap-3 pr-1 text-[11px]">
+              <div className="flex justify-end gap-1 text-sm">
                 <button
                   type="button"
                   onClick={() => onRetry(m.id)}
-                  className="font-medium text-brand-600 hover:underline dark:text-brand-400"
+                  className="min-h-11 px-3 font-medium text-brand-700 hover:underline dark:text-sky-400"
                 >
                   ลองใหม่
                 </button>
                 <button
                   type="button"
                   onClick={() => onDiscard(m.id)}
-                  className="text-slate-500 hover:underline dark:text-slate-400"
+                  className="min-h-11 px-3 text-slate-500 hover:underline dark:text-slate-400"
                 >
                   ยกเลิก
                 </button>
@@ -620,7 +836,7 @@ function MessagesList({
 
 function TypingBubble() {
   return (
-    <div className="mt-1 flex justify-start">
+    <div className="mt-1 flex justify-start" role="status" aria-label="กำลังพิมพ์">
       <div className="flex items-center gap-1 rounded-2xl rounded-bl-md bg-white px-3.5 py-3 shadow-sm ring-1 ring-slate-200 dark:bg-slate-800 dark:ring-slate-700">
         <span className="h-2 w-2 animate-typing-dot rounded-full bg-slate-400 [animation-delay:0ms] dark:bg-slate-500" />
         <span className="h-2 w-2 animate-typing-dot rounded-full bg-slate-400 [animation-delay:150ms] dark:bg-slate-500" />

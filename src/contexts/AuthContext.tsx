@@ -11,11 +11,14 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   createUserWithEmailAndPassword,
+  getRedirectResult,
+  indexedDBLocalPersistence,
   onAuthStateChanged,
   setPersistence,
   signInAnonymously,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -70,6 +73,28 @@ function mapFirebaseAuthError(err: unknown): Error {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+/**
+ * Detect if the app is running as a standalone PWA (added to home screen).
+ *
+ * iOS 17+ blocks `window.open()` in standalone mode, so `signInWithPopup`
+ * silently hangs — the popup never opens and no error fires. In that case
+ * we must fall back to `signInWithRedirect`.
+ *
+ * - `display-mode: standalone` covers Android Chrome PWAs and iOS 16.4+
+ * - `navigator.standalone` is the legacy iOS Safari signal (non-standard,
+ *   still set when launched from the home screen)
+ */
+function isStandalonePWA(): boolean {
+  if (typeof window === "undefined") return false;
+  const matchesStandalone =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches;
+  const iosStandalone =
+    (window.navigator as Navigator & { standalone?: boolean }).standalone ===
+    true;
+  return matchesStandalone || iosStandalone;
+}
+
 async function upsertUserDoc(
   user: User,
   override?: { username?: string },
@@ -123,6 +148,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const presenceCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    // PWA Google sign-in path: signInWithRedirect sends the user to Google
+    // and returns to this page on success. We MUST call getRedirectResult on
+    // mount to consume the response — otherwise the credential is dropped
+    // and onAuthStateChanged never fires with the signed-in user.
+    // Errors here (e.g. user closed the OAuth screen) are non-fatal; just log.
+    getRedirectResult(auth).catch((err) => {
+      console.warn("getRedirectResult failed", err);
+    });
+
     const unsub = onAuthStateChanged(auth, async (u: User | null) => {
       setUser(u);
       setLoading(false);
@@ -158,10 +192,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       signInWithGoogle: async (keepLoggedIn = true) => {
         // keepLoggedIn=true (default) -> persist across browser restarts.
         // keepLoggedIn=false -> session-only, cleared when tab closes.
+        //
+        // For the "keep logged in" case, prefer indexedDBLocalPersistence over
+        // browserLocalPersistence: it survives iOS PWA storage partitioning
+        // better than localStorage, which WebKit can clear/partition more
+        // aggressively under ITP and standalone-mode rules.
         await setPersistence(
           auth,
-          keepLoggedIn ? browserLocalPersistence : browserSessionPersistence,
+          keepLoggedIn
+            ? indexedDBLocalPersistence
+            : browserSessionPersistence,
         );
+
+        if (isStandalonePWA()) {
+          // iOS PWA standalone mode blocks window.open(), so signInWithPopup
+          // hangs forever (no popup, no error). signInWithRedirect navigates
+          // the whole page to Google and returns here on success — the result
+          // is consumed by the getRedirectResult() call in our mount effect.
+          //
+          // Note: this function never resolves in the redirect flow because
+          // the page is unloaded mid-call. Callers should not depend on a
+          // resolved promise to update UI — onAuthStateChanged handles that.
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        }
         await signInWithPopup(auth, googleProvider);
       },
       signInAnonymouslyWithNickname: async (nickname: string) => {

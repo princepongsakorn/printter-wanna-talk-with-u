@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import { Avatar } from "../components/Avatar";
 import { Spinner } from "../components/Spinner";
@@ -10,8 +10,9 @@ import {
   otherUidOf,
   subscribeFriendships,
 } from "../lib/friends";
+import { subscribeUserChats } from "../lib/chat";
 import { subscribePresence, type PresenceState } from "../lib/presence";
-import { canSend, hasAccepted, type Friendship } from "../lib/types";
+import { canSend, hasAccepted, type Friendship, type LastMessage } from "../lib/types";
 import { formatChatListTimestamp } from "../lib/time";
 import { isSyntheticEmail, usernameFromSyntheticEmail } from "../lib/username";
 import {
@@ -25,8 +26,13 @@ type Tab = "chats" | "add";
 export function FriendsPage() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<Tab>("chats");
+  // Tab lives in the URL so Back and reload keep the user's place.
+  const [params, setParams] = useSearchParams();
+  const tab: Tab = params.get("tab") === "add" ? "add" : "chats";
+  const setTab = (next: Tab) =>
+    setParams(next === "add" ? { tab: "add" } : {}, { replace: true });
   const [friendships, setFriendships] = useState<Friendship[]>([]);
+  const [chatMetas, setChatMetas] = useState<Record<string, LastMessage>>({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -38,17 +44,27 @@ export function FriendsPage() {
     return unsub;
   }, [user]);
 
+  // A SINGLE RTDB listener over `userChats/{uid}` covers every conversation's
+  // last-message summary — chat-list previews and the most-recent sort order.
+  // This replaces what used to be one listener per row, so the list stays
+  // fast no matter how many people the user chats with.
+  useEffect(() => {
+    if (!user) return;
+    const unsub = subscribeUserChats(user.uid, setChatMetas);
+    return unsub;
+  }, [user]);
+
   if (!user) return null;
 
   return (
     <div className="flex h-full flex-col bg-white dark:bg-slate-900">
       <header className="safe-top sticky top-0 z-10 border-b border-slate-100 bg-white/80 backdrop-blur dark:border-slate-800 dark:bg-slate-900/80">
         <div className="flex items-center justify-between px-4 py-3">
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <Avatar name={user.displayName ?? user.email ?? "me"} photoURL={user.photoURL} size={36} />
-            <div className="leading-tight">
-              <div className="text-sm font-semibold">{user.displayName ?? "คุณ"}</div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
+            <div className="min-w-0 leading-tight">
+              <h1 className="truncate text-sm font-semibold">{user.displayName ?? "คุณ"}</h1>
+              <div className="truncate text-xs text-slate-500 dark:text-slate-400">
                 {isSyntheticEmail(user.email)
                   ? `@${usernameFromSyntheticEmail(user.email)}`
                   : (user.email ?? "anonymous")}
@@ -60,10 +76,14 @@ export function FriendsPage() {
             <button
               type="button"
               onClick={async () => {
+                const warning = user.isAnonymous
+                  ? "ออกจากระบบ? บัญชีชั่วคราวนี้จะกลับเข้ามาอีกไม่ได้"
+                  : "ออกจากระบบ?";
+                if (!window.confirm(warning)) return;
                 await logout();
                 navigate("/login", { replace: true });
               }}
-              className="rounded-lg px-3 py-1.5 text-sm text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              className="min-h-11 rounded-lg px-3 text-sm text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
             >
               ออกจากระบบ
             </button>
@@ -87,7 +107,7 @@ export function FriendsPage() {
         ) : tab === "chats" ? (
           <>
             <NotificationBanner />
-            <ChatList friendships={friendships} myUid={user.uid} />
+            <ChatList friendships={friendships} chatMetas={chatMetas} myUid={user.uid} />
           </>
         ) : (
           <AddFriendForm
@@ -115,9 +135,10 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
-      className={`relative flex-1 rounded-lg px-3 py-2 text-sm font-medium transition ${
+      aria-current={active ? "page" : undefined}
+      className={`relative min-h-11 flex-1 rounded-lg px-3 py-2 text-sm font-medium transition ${
         active
-          ? "text-brand-600 dark:text-brand-500"
+          ? "font-semibold text-brand-700 dark:text-sky-400"
           : "text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
       }`}
     >
@@ -129,7 +150,15 @@ function TabButton({
   );
 }
 
-function ChatList({ friendships, myUid }: { friendships: Friendship[]; myUid: string }) {
+function ChatList({
+  friendships,
+  chatMetas,
+  myUid,
+}: {
+  friendships: Friendship[];
+  chatMetas: Record<string, LastMessage>;
+  myUid: string;
+}) {
   if (friendships.length === 0) {
     return (
       <EmptyState
@@ -139,22 +168,38 @@ function ChatList({ friendships, myUid }: { friendships: Friendship[]; myUid: st
     );
   }
 
+  // Most-recently-active conversation first. Falls back to friendship age
+  // for chats that have no messages yet.
+  const sorted = [...friendships].sort((a, b) => {
+    const ta = chatMetas[a.id]?.createdAt ?? a.createdAt?.toMillis?.() ?? 0;
+    const tb = chatMetas[b.id]?.createdAt ?? b.createdAt?.toMillis?.() ?? 0;
+    return tb - ta;
+  });
+
   return (
     <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-      {friendships.map((f) => (
-        <ChatListRow key={f.id} friendship={f} myUid={myUid} />
+      {sorted.map((f) => (
+        <ChatListRow key={f.id} friendship={f} meta={chatMetas[f.id]} myUid={myUid} />
       ))}
     </ul>
   );
 }
 
-function ChatListRow({ friendship, myUid }: { friendship: Friendship; myUid: string }) {
+function ChatListRow({
+  friendship,
+  meta,
+  myUid,
+}: {
+  friendship: Friendship;
+  meta: LastMessage | undefined;
+  myUid: string;
+}) {
   const otherUid = otherUidOf(friendship, myUid);
   const other = friendship.userInfo?.[otherUid];
   const name = other?.displayName ?? other?.email ?? "เพื่อน";
-  const isMine = friendship.lastMessage?.senderUid === myUid;
-  const preview = friendship.lastMessage?.text
-    ? (isMine ? "คุณ: " : "") + friendship.lastMessage.text
+  const isMine = meta?.senderUid === myUid;
+  const preview = meta?.text
+    ? (isMine ? "คุณ: " : "") + meta.text
     : "เริ่มคุยกันเลย";
 
   const [presence, setPresence] = useState<PresenceState | null>(null);
@@ -183,13 +228,13 @@ function ChatListRow({ friendship, myUid }: { friendship: Friendship; myUid: str
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline justify-between gap-2">
             <span className="truncate font-medium">{name}</span>
-            <span className="shrink-0 text-xs text-slate-400 dark:text-slate-500">
+            <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">
               {formatChatListTimestamp(
-                friendship.lastMessage?.createdAt ?? friendship.createdAt,
+                meta?.createdAt ?? friendship.createdAt?.toMillis?.(),
               )}
             </span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <div className="truncate text-sm text-slate-500 dark:text-slate-400">{preview}</div>
             {isAnon && <StatusChip tone="slate">anonymous</StatusChip>}
             {iCanSend && !theyAccepted && (
@@ -220,7 +265,7 @@ function StatusChip({
         : "bg-slate-100 text-slate-600 ring-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700";
   return (
     <span
-      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ${toneClass}`}
+      className={`shrink-0 rounded-full px-1.5 py-0.5 text-xs font-medium ring-1 ${toneClass}`}
     >
       {children}
     </span>
@@ -269,21 +314,24 @@ function AddFriendForm({ onAdded }: { onAdded: (pairId: string) => void }) {
         <input
           id="friend-identifier"
           type="text"
+          name="friend"
+          autoComplete="off"
+          spellCheck={false}
           inputMode="email"
           autoCapitalize="none"
           autoCorrect="off"
           required
           value={identifier}
           onChange={(e) => setIdentifier(e.target.value)}
-          placeholder="someone@gmail.com หรือ username"
+          placeholder="someone@gmail.com หรือ username…"
           className="mt-3 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-base outline-none ring-brand-500 focus:ring-2 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500"
         />
         <button
           type="submit"
-          disabled={submitting || !identifier}
-          className="mt-3 w-full rounded-xl bg-brand-500 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60"
+          disabled={submitting}
+          className="mt-3 w-full rounded-xl bg-brand-700 px-4 py-3 font-medium text-white shadow-sm transition hover:bg-brand-800 disabled:opacity-60"
         >
-          {submitting ? "กำลังเพิ่ม..." : "เพิ่มเพื่อน"}
+          {submitting ? "กำลังเพิ่ม…" : "เพิ่มเพื่อน"}
         </button>
         {message && (
           <p
@@ -350,7 +398,7 @@ function NotificationBanner() {
   return (
     <div className="mx-3 mt-3 rounded-xl bg-brand-50 p-3 ring-1 ring-brand-100 dark:bg-brand-500/10 dark:ring-brand-500/20">
       <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-500/10 text-brand-600 dark:text-brand-500">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-500/10 text-brand-700 dark:text-sky-400">
           <svg viewBox="0 0 24 24" className="h-4 w-4" fill="currentColor" aria-hidden>
             <path d="M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6V11a6 6 0 1 0-12 0v5l-2 2v1h16v-1l-2-2z" />
           </svg>
@@ -367,14 +415,14 @@ function NotificationBanner() {
               type="button"
               onClick={handleEnable}
               disabled={busy}
-              className="rounded-lg bg-brand-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-brand-600 disabled:opacity-60"
+              className="min-h-11 rounded-lg bg-brand-700 px-4 text-sm font-medium text-white hover:bg-brand-800 disabled:opacity-60"
             >
-              {busy ? "กำลังขอ..." : "เปิดแจ้งเตือน"}
+              {busy ? "กำลังขอ…" : "เปิดแจ้งเตือน"}
             </button>
             <button
               type="button"
               onClick={handleDismiss}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+              className="min-h-11 rounded-lg px-4 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
             >
               ไม่ใช่ตอนนี้
             </button>
@@ -393,7 +441,7 @@ function EmptyState({ title, description }: { title: string; description: string
           <path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H6a2 2 0 0 1-2-2V6z" />
         </svg>
       </div>
-      <h3 className="text-base font-semibold">{title}</h3>
+      <h2 className="text-balance text-base font-semibold">{title}</h2>
       <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{description}</p>
     </div>
   );
